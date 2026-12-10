@@ -13,3 +13,13 @@ Decryption or stored-key encryption failures defer the bottle by one hour withou
 ## Private backup and deployment gate
 
 Do not export production letter data into public GitHub Actions logs, artifacts or this repository. Export the existing database to a private, access-restricted local destination under the owner's control, encrypt the backup, and verify that it can be opened before migration. D1 Time Travel was verified available by the read-only production preflight but is not a substitute for an independently retained backup. Preserve the existing encryption secret; do not regenerate it. Confirm recovery arrangements and real LINE delivery separately. The maintenance token intentionally has Workers Scripts Read, not deploy permission. This PR does not change production or introduce a new database. The new test uses a local Cloudflare Worker and D1 with synthetic rows; all outbound provider requests are mocked, and unmatched requests are blocked.
+
+## Preserve production configuration
+
+The operator reported an encrypted independent backup and a successful in-memory restore/integrity check. No encrypted API key was present in that backup, so it did not establish the value or recoverability of the existing Worker secret. Do not treat a secret name or absence of ciphertext as proof of key recovery. Confirm secure recovery arrangements before accepting newly encrypted content. No backup contents, secret values, user identifiers or test credentials belong in the repository.
+
+Before production changes, use a disposable local D1/test environment and an explicitly authorized test LINE recipient for real delivery. Do not route test messages to real queued recipients. Verify the current live application's delivery baseline separately. Compare the current production settings and bindings with the intended release; never deploy the placeholder configuration. Cloudflare documents that ordinary deploys preserve existing secrets, and --keep-vars preserves existing dashboard variables (unless intentionally overwritten by same-name variables in configuration). Use the existing production name, exact DB binding, assets, compatibility and cron configuration; do not change routes or other resources. Review the independent backup's recency before migration. A version preview alone is not an isolated database.
+
+References: https://developers.cloudflare.com/workers/wrangler/commands/workers/ and https://developers.cloudflare.com/workers/configuration/secrets/
+
+Do not run the initial key generation commands when updating an existing deployment. Do not roll back to a pre-encryption version after accepting encrypted content.

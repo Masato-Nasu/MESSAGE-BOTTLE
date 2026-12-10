@@ -52,15 +52,13 @@ Cloudflare WorkersとD1、Messaging APIが有効なLINE公式アカウントを�
 
 [LINEログインの公式手順](https://developers.line.biz/ja/docs/line-login/integrate-line-login/) · [公式アカウントとのリンク](https://developers.line.biz/ja/docs/line-login/link-a-bot/)
 
-### 既存WorkerをBYOK版へ更新する
+### 既存Workerを更新する
 
-`worker.mjs`、`bottle-keys.mjs`、`migrations/0002_bottle_api_key.sql`、`dist/app.js`、`dist/index.html`、`dist/style.css` を差し替え、マイグレーションを適用してデプロイします。既存の設定ファイルは引き継ぎます。暗号化用シークレットは初回のみ生成し、暗号化済みの投函が残っている間は同じ値を維持します。
+既存の本番Workerでは、初回セットアップの鍵生成コマンドを再実行しないでください。既存の `BOTTLE_KEY_ENCRYPTION_SECRET` を保持してください。暗号化済みのAPIキーや手紙が残っている場合、鍵を変更すると復号できなくなります。復旧用の鍵は別途安全に保管してください。
 
-```sh
-openssl rand -hex 32 | tr -d '\n' | npx wrangler secret put BOTTLE_KEY_ENCRYPTION_SECRET
-npx wrangler d1 migrations apply DB --remote
-npx wrangler deploy
-```
+公開前に [SECURITY-ROLLOUT.md](SECURITY-ROLLOUT.md) の条件を確認してください。リポジトリの `wrangler.toml` は初回セットアップ用の仮設定を含むため、そのまま本番に適用しないでください。現在の本番D1バインディング、LINEの基本ID、既存変数、Cron、公開先を確認し、既存設定を維持する必要があります。通常のWorkerデプロイは既存Secretを保持しますが、変数には `--keep-vars` が必要です。既存Secretと同名の変数を定義しないでください。
+
+公開前のバックアップ、鍵の復旧手段、隔離された実配信テスト、対象DBのスキーマ確認が済むまで、本番マイグレーションやデプロイを行わないでください。
 
 新しい投函では、入力したAPIキーを返信生成までD1に暗号化して保管します。下書きやブラウザストレージにはキーを保存しません。返信の生成完了時、または配信処理が失敗で終了したときに、稼働中のD1の該当レコードからキーを削除します。予約日にキーが失効している場合は返信を生成できません。既存の `OPENAI_API_KEY` はBYOK切り替え前の予約だけで使われます。
 
