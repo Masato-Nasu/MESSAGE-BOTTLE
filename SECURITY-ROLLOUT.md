@@ -1,0 +1,11 @@
+# Content encryption rollout
+
+This change encrypts new letters and generated replies at rest using AES-GCM with random nonces and a distinct HKDF-derived key from the existing BOTTLE_KEY_ENCRYPTION_SECRET. The authenticated context binds ciphertext to the bottle ID and message/reply field. This is server-side encryption, not end-to-end encryption: the service decrypts to generate a reply and deliver through LINE.
+
+Before deploying, back up the production D1 database securely; verify the existing encryption secret is configured and retained; apply migration 0003 to the correct D1 database; test new and legacy pending bottles, retries and LINE delivery in a separate test environment. Do not change the encryption secret while any queued encrypted content or API keys need it. A key rotation scheme and secure key recovery plan are needed before rotating. Never store the secret in GitHub or a public document.
+
+Legacy plaintext is not deleted or retroactively encrypted by this change. No retention or automatic deletion policy is imposed. Long-delayed pending letters must be retained until their scheduled delivery; decide sent/failed retention and user cancellation separately. Prior plaintext can remain in backups even after any later migration.
+
+Important rollback constraint: older workers cannot read newly encrypted letters. Do not roll back to a pre-encryption worker after accepting new encrypted bottles; use a compatible forward fix or a separately tested recovery procedure. Do not deploy simply because the unit tests pass: D1 migration and delivery integration tests are required.
+
+Decryption or stored-key encryption failures defer the bottle by one hour without consuming delivery attempts or clearing the API key. The worker logs only a fixed error code. Investigate and restore the correct key promptly; LINE's existing retry expiry still applies after a delivery has begun. SQLite-backed integration tests simulate D1 and mock all provider calls; real Cloudflare D1 and LINE delivery remain separate rollout checks.

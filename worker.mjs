@@ -2,6 +2,7 @@ import { arrivalTime, periods } from './dist/periods.mjs';
 import { letterLimit, longLetterThreshold } from './dist/letter.mjs';
 import { beginLineLogin, finishLineLogin, lineLoginEnabled } from './line-login.mjs';
 import { decryptBottleKey, encryptBottleKey, keyEncryptionConfigured } from './bottle-keys.mjs';
+import { encryptContent, hydrateContent } from './bottle-content.mjs';
 
 const minute = 60_000;
 const day = 24 * 60 * minute;
@@ -34,8 +35,16 @@ async function handleBrowser(request, env, path) {
     return json({ error: '無効なリクエストです。' }, 403);
   }
 
-  const raw = await request.text();
-  if (raw.length > letterLimit * 6 + 1100) return json({ error: '手紙が長すぎます。' }, 413);
+  const limit=letterLimit*6+1100;
+  if(Number(request.headers.get('content-length')||0)>limit)return json({error:'手紙が長すぎます。'},413);
+  const reader=request.body?.getReader();
+  if(!reader)return json({error:'入力を確認してください。'},400);
+  const bytes=new Uint8Array(limit);let size=0;
+  try{while(true){const {done,value}=await reader.read();if(done)break;
+    if(size+value.byteLength>limit){await reader.cancel();return json({error:'手紙が長すぎます。'},413);}
+    bytes.set(value,size);size+=value.byteLength;
+  }}finally{reader.releaseLock();}
+  const raw=new TextDecoder().decode(bytes.subarray(0,size));
   let data;
   try { data = JSON.parse(raw); } catch { return json({ error: '入力を確認してください。' }, 400); }
   if (!uuidPattern.test(data?.browserKey)) return json({ error: 'ページを開き直してください。' }, 400);
@@ -90,14 +99,15 @@ async function handleBrowser(request, env, path) {
   }
   const encryptedKey = await encryptBottleKey(env, data.id, apiKey);
   const due = arrivalTime(now, data.period);
+  const encryptedMessage=await encryptContent(env,data.id,'message',message);
   const inserted = await db.prepare(
-    `INSERT INTO bottles (id, line_id, message, created_at, due_at, next_at, encrypted_api_key)
-     SELECT ?, ?, ?, ?, ?, ?, ?
+    `INSERT INTO bottles (id, line_id, message, created_at, due_at, next_at, encrypted_api_key, message_ciphertext)
+     SELECT ?, ?, '', ?, ?, ?, ?, ?
      WHERE (SELECT COUNT(*) FROM bottles WHERE line_id = ? AND created_at > ?) < 5
        AND (SELECT COUNT(*) FROM bottles WHERE created_at > ?) < 80
      ON CONFLICT(id) DO NOTHING
      RETURNING id`
-  ).bind(data.id, connection.line_id, message, now, due, due, encryptedKey, connection.line_id, now - day, now - day).first();
+  ).bind(data.id, connection.line_id, now, due, due, encryptedKey, encryptedMessage, connection.line_id, now - day, now - day).first();
   if (!inserted && !await existing.first()) return json({ error: '投函の上限に達しました。時間を置いてお試しください。' }, 429);
   return json({ accepted: true });
 }
@@ -141,6 +151,7 @@ async function searchReply(message, env, apiKey) {
     : '拾い主として選んだ理由が伝わる日本語の短い手紙を２〜４文で書く。';
   const response = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
+    redirect: 'error',
     headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(longLetter ? 105_000 : 65_000),
     body: JSON.stringify({
@@ -184,6 +195,7 @@ async function deliver(bottle, env) {
     .map((text) => ({ type: 'text', text }));
   const response = await fetch('https://api.line.me/v2/bot/message/push', {
     method: 'POST',
+    redirect: 'error',
     headers: {
       Authorization: 'Bearer ' + env.LINE_CHANNEL_ACCESS_TOKEN,
       'Content-Type': 'application/json',
@@ -211,33 +223,54 @@ async function processDue(env) {
   ).bind(now, now).all();
   await Promise.all(results.map(async ({ id }) => {
     const lease = Date.now() + 4 * minute;
-    const bottle = await db.prepare(
+    const stored = await db.prepare(
       `UPDATE bottles SET lease_until = ?, attempts = attempts + 1
        WHERE id = ? AND state = 'pending' AND next_at <= ? AND lease_until <= ? RETURNING *`
     ).bind(lease, id, now, now).first();
-    if (!bottle) return;
+    if (!stored) return;
 
     try {
+      // A lost or temporarily incorrect encryption key must never consume a
+      // delivery attempt or erase the queued BYOK key.
+      let bottle;
+      try { bottle=await hydrateContent(env,stored); }
+      catch { throw new Error('STORED_CRYPTO_UNAVAILABLE'); }
       if (bottle.delivery_started_at && Date.now() - bottle.delivery_started_at >= 23 * 60 * minute) {
         throw new Error('LINE_RETRY_EXPIRED');
       }
       if (!bottle.reply) {
-        const apiKey = bottle.encrypted_api_key
-          ? await decryptBottleKey(env, id, bottle.encrypted_api_key)
-          : env.OPENAI_API_KEY; // Bottles already queued before BYOK.
+        let apiKey=env.OPENAI_API_KEY; // Bottles already queued before BYOK.
+        if(bottle.encrypted_api_key){
+          try { apiKey=await decryptBottleKey(env,id,bottle.encrypted_api_key); }
+          catch { throw new Error('STORED_CRYPTO_UNAVAILABLE'); }
+        }
         if (!apiKey) throw new Error('AI_KEY_MISSING');
         bottle.reply = await searchReply(bottle.message, env, apiKey);
       }
       const started = bottle.delivery_started_at || Date.now();
-      await db.prepare('UPDATE bottles SET reply = ?, delivery_started_at = ?, encrypted_api_key = NULL WHERE id = ? AND lease_until = ?')
-        .bind(bottle.reply, started, id, lease).run();
+      // Existing queued legacy bottles still work even without a content key.
+      // Encrypt new replies whenever the existing encryption secret is configured.
+      let replyCipher=null;
+      if(keyEncryptionConfigured(env)){
+        try { replyCipher=await encryptContent(env,id,'reply',bottle.reply); }
+        catch { throw new Error('STORED_CRYPTO_UNAVAILABLE'); }
+      }
+      const result=await db.prepare('UPDATE bottles SET reply = ?, reply_ciphertext = ?, delivery_started_at = ?, encrypted_api_key = NULL WHERE id = ? AND lease_until = ? RETURNING id')
+        .bind(replyCipher?null:bottle.reply,replyCipher,started,id,lease).first();
+      if(!result)return;
       await deliver(bottle, env);
       await db.prepare("UPDATE bottles SET state = 'sent', lease_until = 0 WHERE id = ? AND lease_until = ?")
         .bind(id, lease).run();
     } catch (error) {
-      const terminal = bottle.attempts >= 8 ||
+      if(error.message==='STORED_CRYPTO_UNAVAILABLE'){
+        await db.prepare(`UPDATE bottles SET next_at = ?, lease_until = 0, attempts = MAX(0, attempts - 1)
+          WHERE id = ? AND lease_until = ? AND state = 'pending'`).bind(Date.now()+60*minute,id,lease).run();
+        console.error('MESSAGE_BOTTLE_STORED_CRYPTO_UNAVAILABLE');
+        return;
+      }
+      const terminal = stored.attempts >= 8 ||
         ['AI_401', 'AI_403', 'AI_KEY_MISSING', 'LINE_RETRY_EXPIRED'].includes(error.message);
-      const retryAt = Date.now() + Math.min(120, 2 ** bottle.attempts) * minute;
+      const retryAt = Date.now() + Math.min(120, 2 ** stored.attempts) * minute;
       await db.prepare(
         `UPDATE bottles SET state = ?, next_at = ?, lease_until = 0,
          encrypted_api_key = CASE WHEN ? = 1 THEN NULL ELSE encrypted_api_key END
