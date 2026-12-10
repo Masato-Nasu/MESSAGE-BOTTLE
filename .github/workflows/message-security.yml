@@ -10,7 +10,7 @@ permissions:
 jobs:
   regression:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -18,3 +18,11 @@ jobs:
           node-version: '22'
       - run: node --check worker.mjs
       - run: node --test tests/content-security.test.mjs tests/delivery-security.test.mjs
+      - name: Install isolated local Cloudflare runtime
+        run: |
+          mkdir -p "$RUNNER_TEMP/bottle-runtime"
+          cd "$RUNNER_TEMP/bottle-runtime"
+          npm install --ignore-scripts --no-audit --no-fund wrangler@4.172.1
+          ln -s "$RUNNER_TEMP/bottle-runtime/node_modules" "$GITHUB_WORKSPACE/node_modules"
+      - name: Verify actual Worker with local D1 and mocked providers
+        run: node --test tests/cloudflare-d1.test.mjs
