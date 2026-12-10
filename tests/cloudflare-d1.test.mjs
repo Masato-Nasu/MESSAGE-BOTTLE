@@ -6,14 +6,16 @@ import {createHash,randomUUID} from 'node:crypto';
 import {periods} from '../dist/periods.mjs';
 import {decryptContent} from '../bottle-content.mjs';
 
-const {Miniflare,convertV4MiniflareOptions,createFetchMock}=createRequire(realpathSync('node_modules/wrangler/package.json'))('miniflare');
+const requireRuntime=createRequire(realpathSync('node_modules/wrangler/package.json'));
+const {Miniflare,convertV4MiniflareOptions}=requireRuntime('miniflare');
+const {MockAgent}=requireRuntime('undici');
 const files=['worker.mjs','line-login.mjs','bottle-keys.mjs','bottle-content.mjs','dist/periods.mjs','dist/letter.mjs'];
 const master='ab'.repeat(32);
 const bindings={LINE_CHANNEL_SECRET:'fixture',LINE_CHANNEL_ACCESS_TOKEN:'fixture',LINE_OFFICIAL_ID:'@fixture',BOTTLE_KEY_ENCRYPTION_SECRET:master,OPENAI_API_KEY:'legacy-fixture'};
 // This harness exists only in the in-memory test runtime, never in deployed files.
 const harness="import worker from './worker.mjs';export default {async fetch(r,e){const p=new URL(r.url).pathname;if(p==='/__test_due'||p==='/__test_wrong_key'){let promise;worker.scheduled({},p==='/__test_wrong_key'?{...e,BOTTLE_KEY_ENCRYPTION_SECRET:'cd'.repeat(32)}:e,{waitUntil(p){promise=p}});await promise;return new Response('ok')}return worker.fetch(r,e)}}";
 test('Cloudflare local Worker and D1: migration, encrypted letter, retry, wrong key and legacy delivery',async()=>{
- const mock=createFetchMock();mock.disableNetConnect();
+ const mock=new MockAgent();mock.disableNetConnect();
  const openai=mock.get('https://api.openai.com'),line=mock.get('https://api.line.me');
  const mf=new Miniflare(convertV4MiniflareOptions({modules:[
  {type:'ESModule',path:'test-harness.mjs',contents:harness},
