@@ -17,4 +17,4 @@ jobs:
         with:
           node-version: '22'
       - run: node --check worker.mjs
-      - run: node --test tests/content-security.test.mjs
+      - run: node --test tests/content-security.test.mjs tests/delivery-security.test.mjs

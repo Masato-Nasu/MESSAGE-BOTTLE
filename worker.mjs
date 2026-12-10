@@ -151,6 +151,7 @@ async function searchReply(message, env, apiKey) {
     : '拾い主として選んだ理由が伝わる日本語の短い手紙を２〜４文で書く。';
   const response = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
+    redirect: 'error',
     headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(longLetter ? 105_000 : 65_000),
     body: JSON.stringify({
@@ -194,6 +195,7 @@ async function deliver(bottle, env) {
     .map((text) => ({ type: 'text', text }));
   const response = await fetch('https://api.line.me/v2/bot/message/push', {
     method: 'POST',
+    redirect: 'error',
     headers: {
       Authorization: 'Bearer ' + env.LINE_CHANNEL_ACCESS_TOKEN,
       'Content-Type': 'application/json',
@@ -228,21 +230,31 @@ async function processDue(env) {
     if (!stored) return;
 
     try {
-      const bottle=await hydrateContent(env,stored);
+      // A lost or temporarily incorrect encryption key must never consume a
+      // delivery attempt or erase the queued BYOK key.
+      let bottle;
+      try { bottle=await hydrateContent(env,stored); }
+      catch { throw new Error('STORED_CRYPTO_UNAVAILABLE'); }
       if (bottle.delivery_started_at && Date.now() - bottle.delivery_started_at >= 23 * 60 * minute) {
         throw new Error('LINE_RETRY_EXPIRED');
       }
       if (!bottle.reply) {
-        const apiKey = bottle.encrypted_api_key
-          ? await decryptBottleKey(env, id, bottle.encrypted_api_key)
-          : env.OPENAI_API_KEY; // Bottles already queued before BYOK.
+        let apiKey=env.OPENAI_API_KEY; // Bottles already queued before BYOK.
+        if(bottle.encrypted_api_key){
+          try { apiKey=await decryptBottleKey(env,id,bottle.encrypted_api_key); }
+          catch { throw new Error('STORED_CRYPTO_UNAVAILABLE'); }
+        }
         if (!apiKey) throw new Error('AI_KEY_MISSING');
         bottle.reply = await searchReply(bottle.message, env, apiKey);
       }
       const started = bottle.delivery_started_at || Date.now();
       // Existing queued legacy bottles still work even without a content key.
       // Encrypt new replies whenever the existing encryption secret is configured.
-      const replyCipher=keyEncryptionConfigured(env)?await encryptContent(env,id,'reply',bottle.reply):null;
+      let replyCipher=null;
+      if(keyEncryptionConfigured(env)){
+        try { replyCipher=await encryptContent(env,id,'reply',bottle.reply); }
+        catch { throw new Error('STORED_CRYPTO_UNAVAILABLE'); }
+      }
       const result=await db.prepare('UPDATE bottles SET reply = ?, reply_ciphertext = ?, delivery_started_at = ?, encrypted_api_key = NULL WHERE id = ? AND lease_until = ? RETURNING id')
         .bind(replyCipher?null:bottle.reply,replyCipher,started,id,lease).first();
       if(!result)return;
@@ -250,6 +262,12 @@ async function processDue(env) {
       await db.prepare("UPDATE bottles SET state = 'sent', lease_until = 0 WHERE id = ? AND lease_until = ?")
         .bind(id, lease).run();
     } catch (error) {
+      if(error.message==='STORED_CRYPTO_UNAVAILABLE'){
+        await db.prepare(`UPDATE bottles SET next_at = ?, lease_until = 0, attempts = MAX(0, attempts - 1)
+          WHERE id = ? AND lease_until = ? AND state = 'pending'`).bind(Date.now()+60*minute,id,lease).run();
+        console.error('MESSAGE_BOTTLE_STORED_CRYPTO_UNAVAILABLE');
+        return;
+      }
       const terminal = stored.attempts >= 8 ||
         ['AI_401', 'AI_403', 'AI_KEY_MISSING', 'LINE_RETRY_EXPIRED'].includes(error.message);
       const retryAt = Date.now() + Math.min(120, 2 ** stored.attempts) * minute;
