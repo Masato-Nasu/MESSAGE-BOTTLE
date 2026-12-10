@@ -8,19 +8,44 @@ import {decryptContent} from '../bottle-content.mjs';
 
 const requireRuntime=createRequire(realpathSync('node_modules/wrangler/package.json'));
 const {Miniflare,convertV4MiniflareOptions}=requireRuntime('miniflare');
-const {MockAgent}=requireRuntime('undici');
 const files=['worker.mjs','line-login.mjs','bottle-keys.mjs','bottle-content.mjs','dist/periods.mjs','dist/letter.mjs'];
 const master='ab'.repeat(32);
 const bindings={LINE_CHANNEL_SECRET:'fixture',LINE_CHANNEL_ACCESS_TOKEN:'fixture',LINE_OFFICIAL_ID:'@fixture',BOTTLE_KEY_ENCRYPTION_SECRET:master,OPENAI_API_KEY:'legacy-fixture'};
 // This harness exists only in the in-memory test runtime, never in deployed files.
-const harness="import worker from './worker.mjs';export default {async fetch(r,e){const p=new URL(r.url).pathname;if(p==='/__test_due'||p==='/__test_wrong_key'){let promise;worker.scheduled({},p==='/__test_wrong_key'?{...e,BOTTLE_KEY_ENCRYPTION_SECRET:'cd'.repeat(32)}:e,{waitUntil(p){promise=p}});await promise;return new Response('ok')}return worker.fetch(r,e)}}";
+const harness = `
+import worker from './worker.mjs';
+let mode='success', expected='', aiCalls=0,lineCalls=0, lastRetry='';
+globalThis.fetch=async (input,init)=>{
+ const url=typeof input==='string'?input:input.url;
+ const body=JSON.parse(init.body);
+ if(url==='https://api.openai.com/v1/responses'){
+  if(body.input!==expected||init.redirect!=='error')throw Error('TEST_UNEXPECTED_AI');
+  aiCalls++;
+  return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'お手紙をありがとうございます。',annotations:[{type:'url_citation',url:'https://example.org/article'}]}]}]});
+ }
+ if(url==='https://api.line.me/v2/bot/message/push'){
+  if(!body.messages[0].text.includes(expected)||init.redirect!=='error')throw Error('TEST_UNEXPECTED_LINE');
+  lineCalls++;lastRetry=init.headers['X-Line-Retry-Key'];
+  return new Response(null,{status:mode==='fail'?500:200});
+ }
+ throw Error('TEST_NETWORK_DISABLED');
+};
+export default {async fetch(r,e){
+ const p=new URL(r.url).pathname;
+ if(p==='/__test_stats')return Response.json({aiCalls,lineCalls,lastRetry});
+ if(p==='/__test_due'||p==='/__test_wrong_key'){
+  const test=await r.json();mode=test.mode;expected=test.message;
+  let promise;worker.scheduled({},p==='/__test_wrong_key'?{...e,BOTTLE_KEY_ENCRYPTION_SECRET:'cd'.repeat(32)}:e,{waitUntil(p){promise=p}});
+  await promise;return new Response('ok');
+ }
+ return worker.fetch(r,e);
+}}
+`;
 test('Cloudflare local Worker and D1: migration, encrypted letter, retry, wrong key and legacy delivery',async()=>{
- const mock=new MockAgent();mock.disableNetConnect();
- const openai=mock.get('https://api.openai.com'),line=mock.get('https://api.line.me');
  const mf=new Miniflare(convertV4MiniflareOptions({modules:[
  {type:'ESModule',path:'test-harness.mjs',contents:harness},
  ...files.map(path=>({type:'ESModule',path,contents:readFileSync(path,'utf8')}))
- ],modulesRoot:process.cwd(),d1Databases:{DB:'message-bottle-local-test'},bindings,compatibilityDate:'2026-11-06',fetchMock:mock}));
+ ],modulesRoot:process.cwd(),d1Databases:{DB:'message-bottle-local-test'},bindings,compatibilityDate:'2026-11-06'}));
  try{
   const db=await mf.getD1Database('DB');
   async function migrate(file){
@@ -42,23 +67,20 @@ test('Cloudflare local Worker and D1: migration, encrypted letter, retry, wrong 
   let r=await row(id);
   assert.equal(r.message,'');assert.equal(await decryptContent(bindings,id,'message',r.message_ciphertext),message);
   await db.prepare('UPDATE bottles SET next_at=0, attempts=7 WHERE id=?').bind(id).run();
-  assert.equal((await call('/__test_wrong_key')).status,200);
+  const due=(path,mode,message)=>call(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,message})});
+  assert.equal((await due('/__test_wrong_key','success',message)).status,200);
   let after=await row(id);assert.equal(after.state,'pending');assert.equal(after.attempts,7);assert.equal(after.encrypted_api_key,r.encrypted_api_key);
   // Reset the synthetic attempt count after proving failure doesn't consume attempts.
   await db.prepare('UPDATE bottles SET next_at=0, attempts=0 WHERE id=?').bind(id).run();
-  const aiReply=JSON.stringify({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'お手紙をありがとうございます。',annotations:[{type:'url_citation',url:'https://example.org/article'}]}]}]});
-  openai.intercept({method:'POST',path:'/v1/responses',body:body=>JSON.parse(body).input===message}).reply(200,aiReply,{headers:{'content-type':'application/json'}});
-  line.intercept({method:'POST',path:'/v2/bot/message/push',body:body=>JSON.parse(body).messages[0].text.includes(message)}).reply(500,'');
-  assert.equal((await call('/__test_due')).status,200);
+  assert.equal((await due('/__test_due','fail',message)).status,200);
   after=await row(id);assert.equal(after.state,'pending');assert.equal(after.reply,null);assert(after.reply_ciphertext);assert.equal(after.encrypted_api_key,null);
+  const first=await (await call('/__test_stats')).json();assert.equal(first.aiCalls,1);assert.equal(first.lineCalls,1);assert.equal(first.lastRetry,id);
   await db.prepare('UPDATE bottles SET next_at=0 WHERE id=?').bind(id).run();
-  line.intercept({method:'POST',path:'/v2/bot/message/push',body:body=>JSON.parse(body).messages[0].text.includes(message)}).reply(200,'');
-  assert.equal((await call('/__test_due')).status,200);assert.equal((await row(id)).state,'sent');
+  assert.equal((await due('/__test_due','success',message)).status,200);assert.equal((await row(id)).state,'sent');
+  const second=await (await call('/__test_stats')).json();assert.equal(second.aiCalls,1);assert.equal(second.lineCalls,2);assert.equal(second.lastRetry,first.lastRetry);
   await db.prepare('UPDATE bottles SET next_at=0 WHERE id=?').bind(old).run();
-  openai.intercept({method:'POST',path:'/v1/responses',body:body=>JSON.parse(body).input===oldMessage}).reply(200,aiReply,{headers:{'content-type':'application/json'}});
-  line.intercept({method:'POST',path:'/v2/bot/message/push',body:body=>JSON.parse(body).messages[0].text.includes(oldMessage)}).reply(200,'');
-  assert.equal((await call('/__test_due')).status,200);
+  assert.equal((await due('/__test_due','success',oldMessage)).status,200);
   after=await row(old);assert.equal(after.state,'sent');assert.equal(after.message,oldMessage);assert(after.reply_ciphertext);
-  mock.assertNoPendingInterceptors();
- }finally{await mf.dispose();await mock.close();}
+  const final=await (await call('/__test_stats')).json();assert.equal(final.aiCalls,2);assert.equal(final.lineCalls,3);
+ }finally{await mf.dispose();}
 });
