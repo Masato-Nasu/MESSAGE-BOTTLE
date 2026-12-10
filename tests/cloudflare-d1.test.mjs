@@ -16,15 +16,18 @@ const harness = `
 import worker from './worker.mjs';
 let mode='success', expected='', aiCalls=0,lineCalls=0, lastRetry='';
 globalThis.fetch=async (input,init)=>{
- const url=typeof input==='string'?input:input.url;
+ // Construct a real workerd Request so unsupported redirect modes cannot pass mocks.
+ const outbound=new Request(input,init);
+ if(outbound.redirect!=='manual')throw Error('TEST_UNSAFE_REDIRECT');
+ const url=outbound.url;
  const body=JSON.parse(init.body);
  if(url==='https://api.openai.com/v1/responses'){
-  if(body.input!==expected||init.redirect!=='error')throw Error('TEST_UNEXPECTED_AI');
+  if(body.input!==expected||init.redirect!=='manual')throw Error('TEST_UNEXPECTED_AI');
   aiCalls++;
   return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'お手紙をありがとうございます。',annotations:[{type:'url_citation',url:'https://example.org/article'}]}]}]});
  }
  if(url==='https://api.line.me/v2/bot/message/push'){
-  if(!body.messages[0].text.includes(expected)||init.redirect!=='error')throw Error('TEST_UNEXPECTED_LINE');
+  if(!body.messages[0].text.includes(expected)||init.redirect!=='manual')throw Error('TEST_UNEXPECTED_LINE');
   lineCalls++;lastRetry=init.headers['X-Line-Retry-Key'];
   return new Response(null,{status:mode==='fail'?500:200});
  }

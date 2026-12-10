@@ -151,7 +151,8 @@ async function searchReply(message, env, apiKey) {
     : '拾い主として選んだ理由が伝わる日本語の短い手紙を２〜４文で書く。';
   const response = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
-    redirect: 'error',
+    // Manual mode protects credentials and works on the existing compatibility date.
+    redirect: 'manual',
     headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(longLetter ? 105_000 : 65_000),
     body: JSON.stringify({
@@ -195,7 +196,8 @@ async function deliver(bottle, env) {
     .map((text) => ({ type: 'text', text }));
   const response = await fetch('https://api.line.me/v2/bot/message/push', {
     method: 'POST',
-    redirect: 'error',
+    // Manual mode protects credentials and works on the existing compatibility date.
+    redirect: 'manual',
     headers: {
       Authorization: 'Bearer ' + env.LINE_CHANNEL_ACCESS_TOKEN,
       'Content-Type': 'application/json',

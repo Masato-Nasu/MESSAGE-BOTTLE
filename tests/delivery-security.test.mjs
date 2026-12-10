@@ -23,16 +23,17 @@ function fixture(){
  return {sql,env,id,message,launch,row,due};
 }
 function mock(){
- const calls=[];let lineStatus=200;
+ const calls=[];let lineStatus=200,aiStatus=200;
  const saved=globalThis.fetch;
  globalThis.fetch=async(url,opts)=>{
   calls.push({url,opts,body:JSON.parse(opts.body)});
-  assert.equal(opts.redirect,'error');
+  assert.equal(opts.redirect,'manual');
+  if(url==='https://api.openai.com/v1/responses' && aiStatus!==200)return new Response(null,{status:aiStatus,headers:{Location:'https://example.invalid'}});
   if(url==='https://api.openai.com/v1/responses')return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'お手紙をありがとうございます。',annotations:[{type:'url_citation',url:'https://example.org/article'}]}]}]});
   assert.equal(url,'https://api.line.me/v2/bot/message/push');
   return new Response(null,{status:lineStatus});
  };
- return {calls,fail(){lineStatus=500},succeed(){lineStatus=200},restore(){globalThis.fetch=saved;}};
+ return {calls,fail(){lineStatus=500},succeed(){lineStatus=200},redirectAI(){aiStatus=302},redirectLine(){lineStatus=302},restore(){globalThis.fetch=saved;}};
 }
 test('new letter stays encrypted at rest; LINE retry reuses encrypted reply',async()=>{
  const f=fixture(),m=mock();
@@ -62,4 +63,20 @@ test('legacy plaintext pending letter remains deliverable and new reply is encry
   f.sql.prepare("INSERT INTO bottles(id,line_id,message,created_at,due_at,next_at) VALUES(?,?,?,0,0,0)").run(f.id,'test-line-user',f.message);
   await f.due();assert.equal(f.row().state,'sent');assert.equal(f.row().message,f.message);assert.equal(f.row().reply,null);assert(f.row().reply_ciphertext);assert.equal(m.calls.length,2);
  }finally{m.restore();f.sql.close();}
+});
+
+test('provider redirects never follow or mark delivery successful',async()=>{
+ const f=fixture(),m=mock();
+ try{
+  await f.launch();
+  m.redirectAI();await f.due();
+  assert.equal(f.row().state,'pending');assert(f.row().encrypted_api_key);
+  assert.equal(m.calls.length,1);
+ }finally{m.restore();f.sql.close();}
+ const g=fixture(),n=mock();
+ try{
+  await g.launch();n.redirectLine();await g.due();
+  assert.equal(g.row().state,'pending');assert(g.row().reply_ciphertext);
+  assert.equal(n.calls.length,2);
+ }finally{n.restore();g.sql.close();}
 });
