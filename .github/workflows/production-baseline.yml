@@ -1,0 +1,46 @@
+name: Reconstruct MESSAGE BOTTLE public baseline
+on:
+  push:
+    branches: ['security/production-baseline-*']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Reconstruct historical Worker offline from production
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          git -C "$work" init -q
+          git -C "$work" fetch --quiet --depth=1 https://github.com/Masato-Nasu/MESSAGE-BOTTLE.git da47d40996b5c44751bcf47c39f1d2387042cead
+          git -C "$work" checkout --quiet --detach FETCH_HEAD
+          cd "$work"
+          npx --yes wrangler@4.172.1 deploy --dry-run --outdir "$work/bundle"
+          python3 - <<'PY'
+          import hashlib,pathlib,re,subprocess,tempfile
+          files=list(pathlib.Path('bundle').rglob('*.js'))+list(pathlib.Path('bundle').rglob('*.mjs'))
+          if len(files)!=1: raise SystemExit('Expected exactly one script')
+          data=files[0].read_bytes()
+          print('PUBLIC_BASELINE_BUNDLE_SHA256='+hashlib.sha256(data).hexdigest())
+          data=re.sub(rb'(?m)^//[#@] sourceMappingURL=[^\r\n]*(?:\r?\n)?\Z',b'',data)
+          print('PUBLIC_BASELINE_WITHOUT_MAP_SHA256='+hashlib.sha256(data).hexdigest())
+          base='https://message-bottle.1bitexist.workers.dev'
+          for f in sorted(pathlib.Path('dist').iterdir()):
+              if not f.is_file(): continue
+              path='/' if f.name=='index.html' else '/'+f.name
+              with tempfile.TemporaryDirectory() as tmp:
+                  out=pathlib.Path(tmp)/'response'
+                  p=subprocess.run(['curl','--silent','--show-error','--max-time','20','--max-filesize','8388608','--proto','=https','--output',str(out),'--write-out','%{http_code}',base+path],capture_output=True,text=True)
+                  print('PUBLIC_ASSET_'+f.name+'='+str(p.returncode==0 and p.stdout=='200' and out.read_bytes()==f.read_bytes()).lower())
+          PY
