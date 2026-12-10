@@ -240,6 +240,9 @@ async function processDue(env) {
       if (bottle.delivery_started_at && Date.now() - bottle.delivery_started_at >= 23 * 60 * minute) {
         throw new Error('LINE_RETRY_EXPIRED');
       }
+      // Do not call AI or write a plaintext reply if the new key is missing.
+      // An already encrypted reply can be reused without re-encryption.
+      if (!stored.reply_ciphertext && !keyEncryptionConfigured(env)) throw new Error('STORED_CRYPTO_UNAVAILABLE');
       if (!bottle.reply) {
         let apiKey=env.OPENAI_API_KEY; // Bottles already queued before BYOK.
         if(bottle.encrypted_api_key){
@@ -250,15 +253,13 @@ async function processDue(env) {
         bottle.reply = await searchReply(bottle.message, env, apiKey);
       }
       const started = bottle.delivery_started_at || Date.now();
-      // Existing queued legacy bottles still work even without a content key.
-      // Encrypt new replies whenever the existing encryption secret is configured.
-      let replyCipher=null;
-      if(keyEncryptionConfigured(env)){
+      let replyCipher=stored.reply_ciphertext;
+      if(!replyCipher){
         try { replyCipher=await encryptContent(env,id,'reply',bottle.reply); }
         catch { throw new Error('STORED_CRYPTO_UNAVAILABLE'); }
       }
       const result=await db.prepare('UPDATE bottles SET reply = ?, reply_ciphertext = ?, delivery_started_at = ?, encrypted_api_key = NULL WHERE id = ? AND lease_until = ? RETURNING id')
-        .bind(replyCipher?null:bottle.reply,replyCipher,started,id,lease).first();
+        .bind(null,replyCipher,started,id,lease).first();
       if(!result)return;
       await deliver(bottle, env);
       await db.prepare("UPDATE bottles SET state = 'sent', lease_until = 0 WHERE id = ? AND lease_until = ?")

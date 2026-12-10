@@ -1,26 +1,25 @@
-import {keyEncryptionConfigured} from './bottle-keys.mjs';
+import {masterBytes,parseCiphertext,encodeV2,derivedV2Key} from './bottle-keys.mjs';
 const enc=new TextEncoder(),dec=new TextDecoder('utf-8',{fatal:true});
-async function contentKey(env){
- if(!keyEncryptionConfigured(env))throw Error('CONTENT_KEY_UNAVAILABLE');
- const raw=Uint8Array.from(env.BOTTLE_KEY_ENCRYPTION_SECRET.match(/../g),x=>parseInt(x,16));
+async function contentKey(env,version){
+ if(version===2){
+  try{return await derivedV2Key(env,'letter-and-reply');}catch{throw Error('CONTENT_KEY_UNAVAILABLE');}
+ }
+ let raw;try{raw=masterBytes(env,1);}catch{throw Error('CONTENT_KEY_UNAVAILABLE');}
  const master=await crypto.subtle.importKey('raw',raw,'HKDF',false,['deriveKey']);
- return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:enc.encode('MESSAGE-BOTTLE/content/v1'),info:enc.encode('letter-and-reply')},master,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+ return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:enc.encode('MESSAGE-BOTTLE/content/v1'),info:enc.encode('letter-and-reply')},master,{name:'AES-GCM',length:256},false,['decrypt']);
 }
-function params(iv,id,field){
+function params(iv,id,field,version){
  if(!['message','reply'].includes(field))throw Error('INVALID_CONTENT_FIELD');
- return {name:'AES-GCM',iv,additionalData:enc.encode(JSON.stringify(['message-bottle-content-v1',id,field]))};
+ return {name:'AES-GCM',iv,additionalData:enc.encode(JSON.stringify(['message-bottle-content-v'+version,id,field]))};
 }
 export async function encryptContent(env,id,field,value){
  const iv=crypto.getRandomValues(new Uint8Array(12));
- const cipher=new Uint8Array(await crypto.subtle.encrypt(params(iv,id,field),await contentKey(env),enc.encode(value)));
- const bytes=new Uint8Array(iv.length+cipher.length);bytes.set(iv);bytes.set(cipher,iv.length);
- let binary='';for(let i=0;i<bytes.length;i+=4096)binary+=String.fromCharCode(...bytes.subarray(i,i+4096));
- return btoa(binary);
+ const cipher=new Uint8Array(await crypto.subtle.encrypt(params(iv,id,field,2),await contentKey(env,2),enc.encode(value)));
+ return encodeV2(iv,cipher);
 }
 export async function decryptContent(env,id,field,stored){
- const bytes=Uint8Array.from(atob(stored),x=>x.charCodeAt(0));
- if(bytes.length<28)throw Error('INVALID_CONTENT');
- return dec.decode(await crypto.subtle.decrypt(params(bytes.slice(0,12),id,field),await contentKey(env),bytes.slice(12)));
+ const {version,bytes}=parseCiphertext(stored);
+ return dec.decode(await crypto.subtle.decrypt(params(bytes.slice(0,12),id,field,version),await contentKey(env,version),bytes.slice(12)));
 }
 export async function hydrateContent(env,row){
  return {...row,
