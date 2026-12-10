@@ -10,7 +10,7 @@ const requireRuntime=createRequire(realpathSync('node_modules/wrangler/package.j
 const {Miniflare,convertV4MiniflareOptions}=requireRuntime('miniflare');
 const files=['worker.mjs','line-login.mjs','bottle-keys.mjs','bottle-content.mjs','dist/periods.mjs','dist/letter.mjs'];
 const master='ab'.repeat(32);
-const bindings={LINE_CHANNEL_SECRET:'fixture',LINE_CHANNEL_ACCESS_TOKEN:'fixture',LINE_OFFICIAL_ID:'@fixture',BOTTLE_KEY_ENCRYPTION_SECRET:master,OPENAI_API_KEY:'legacy-fixture'};
+const bindings={LINE_CHANNEL_SECRET:'fixture',LINE_CHANNEL_ACCESS_TOKEN:'fixture',LINE_OFFICIAL_ID:'@fixture',BOTTLE_KEY_ENCRYPTION_SECRET:master,BOTTLE_RECOVERY_KEY_V2:'ef'.repeat(32),OPENAI_API_KEY:'legacy-fixture'};
 // This harness exists only in the in-memory test runtime, never in deployed files.
 const harness = `
 import worker from './worker.mjs';
@@ -38,7 +38,7 @@ export default {async fetch(r,e){
  if(p==='/__test_stats')return Response.json({aiCalls,lineCalls,lastRetry});
  if(p==='/__test_due'||p==='/__test_wrong_key'){
   const test=await r.json();mode=test.mode;expected=test.message;
-  let promise;worker.scheduled({},p==='/__test_wrong_key'?{...e,BOTTLE_KEY_ENCRYPTION_SECRET:'cd'.repeat(32)}:e,{waitUntil(p){promise=p}});
+  let promise;worker.scheduled({},p==='/__test_wrong_key'?{...e,BOTTLE_RECOVERY_KEY_V2:'cd'.repeat(32)}:e,{waitUntil(p){promise=p}});
   await promise;return new Response('ok');
  }
  return worker.fetch(r,e);
@@ -68,7 +68,7 @@ test('Cloudflare local Worker and D1: migration, encrypted letter, retry, wrong 
   const launched=await call('/api/launch',{method:'POST',headers:{Origin:'https://test.local','Content-Type':'application/json'},body:JSON.stringify({id,browserKey,message,period:periods[0][0],apiKey:'sk-'+'fixture'.repeat(4)})});
   assert.equal(launched.status,200);assert.deepEqual(await launched.json(),{accepted:true});
   let r=await row(id);
-  assert.equal(r.message,'');assert.equal(await decryptContent(bindings,id,'message',r.message_ciphertext),message);
+  assert.equal(r.message,'');assert.match(r.message_ciphertext,/^v2:/);assert.match(r.encrypted_api_key,/^v2:/);assert.equal(await decryptContent(bindings,id,'message',r.message_ciphertext),message);
   await db.prepare('UPDATE bottles SET next_at=0, attempts=7 WHERE id=?').bind(id).run();
   const due=(path,mode,message)=>call(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,message})});
   assert.equal((await due('/__test_wrong_key','success',message)).status,200);
