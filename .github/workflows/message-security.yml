@@ -12,8 +12,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - run: node --check worker.mjs
@@ -26,3 +28,5 @@ jobs:
           ln -s "$RUNNER_TEMP/bottle-runtime/node_modules" "$GITHUB_WORKSPACE/node_modules"
       - name: Verify actual Worker with local D1 and mocked providers
         run: node --test tests/cloudflare-d1.test.mjs
+      - name: Exercise isolated acceptance harness with all providers mocked
+        run: node scripts/isolated-line-test.mjs --mock
