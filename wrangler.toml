@@ -12,7 +12,7 @@ crons = ["* * * * *"]
 
 [vars]
 LINE_OFFICIAL_ID = "@REPLACE_ME"
-OPENAI_MODEL = "gpt-5-mini"
+OPENAI_MODEL = "gpt-6-luna"
 
 [[d1_databases]]
 binding = "DB"
