@@ -156,7 +156,7 @@ async function searchReply(message, env, apiKey) {
     headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(longLetter ? 105_000 : 65_000),
     body: JSON.stringify({
-      model: env.OPENAI_MODEL || 'gpt-5-mini',
+      model: /^(?:gpt-5-mini|gpt-5-mini-2025-08-07)?$/.test(String(env.OPENAI_MODEL || '').trim()) ? 'gpt-6-luna' : String(env.OPENAI_MODEL).trim(),
       store: false,
       reasoning: { effort: 'low' },
       tools: [{ type: 'web_search' }],

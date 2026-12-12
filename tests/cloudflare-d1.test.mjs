@@ -22,6 +22,7 @@ globalThis.fetch=async (input,init)=>{
  const url=outbound.url;
  const body=JSON.parse(init.body);
  if(url==='https://api.openai.com/v1/responses'){
+  if(JSON.parse(init.body).model!=='gpt-6-luna')throw Error('Unexpected model: retirement migration regression');
   if(body.input!==expected||init.redirect!=='manual')throw Error('TEST_UNEXPECTED_AI');
   aiCalls++;
   return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'お手紙をありがとうございます。',annotations:[{type:'url_citation',url:'https://example.org/article'}]}]}]});
